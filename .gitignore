@@ -39,3 +39,6 @@ server/__pycache__/
 # Misc
 .firebase/
 
+# Firebase service account credentials
+/hardware/raspberry_pi_5/serviceAccountKey.json
+

@@ -15,17 +15,8 @@ const DEFAULT_ITEMS = [
   'Sensor Ultrasonik'
 ]
 
-const randomItem = (items) => {
-  const source = items.length > 0 ? items : DEFAULT_ITEMS
-  return source[Math.floor(Math.random() * source.length)]
-}
-
-const randomBox = () => ({
-  x: `${12 + Math.floor(Math.random() * 30)}%`,
-  y: `${20 + Math.floor(Math.random() * 30)}%`,
-  w: `${34 + Math.floor(Math.random() * 22)}%`,
-  h: `${24 + Math.floor(Math.random() * 18)}%`
-})
+const RECOGNITION_URL = (import.meta.env.VITE_RECOGNITION_URL || 'http://localhost:5000').replace(/\/$/, '')
+const HARDWARE_URL = (import.meta.env.VITE_HARDWARE_URL || RECOGNITION_URL).replace(/\/$/, '')
 
 const normalizeComponentName = (value) => {
   return String(value || '')
@@ -63,42 +54,41 @@ const StudentPortalPage = () => {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [saving, setSaving] = useState(false)
-  const videoRef = useRef(null)
-  const streamRef = useRef(null)
-  const timerRef = useRef(null)
-
-  const clearScannerTimer = () => {
-    if (timerRef.current) {
-      clearInterval(timerRef.current)
-      timerRef.current = null
-    }
-  }
+  const [recognizing, setRecognizing] = useState(false)
+  const [remoteStreamUrl, setRemoteStreamUrl] = useState(null)
+  const streamIntervalRef = useRef(null)
 
   const stopCamera = () => {
-    clearScannerTimer()
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => track.stop())
-      streamRef.current = null
+    if (streamIntervalRef.current) {
+      clearInterval(streamIntervalRef.current)
+      streamIntervalRef.current = null
     }
-
-    if (videoRef.current) {
-      videoRef.current.srcObject = null
-    }
-
     setCameraOn(false)
     setScanning(false)
     setCapturedImage('')
     setDetected(null)
+    setRemoteStreamUrl(null)
   }
 
-  const runFakeDetection = (itemNames) => {
-    const itemName = randomItem(itemNames)
-
-    setDetected({
-      name: itemName,
-      box: randomBox(),
-      at: new Date().toLocaleTimeString('id-ID')
+  const handleDoorTrigger = async (selectedStatus, componentName) => {
+    const response = await fetch(`${HARDWARE_URL}/api/door/open`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        status: selectedStatus,
+        component: componentName || '',
+        student_nim: student.nim || ''
+      })
     })
+
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok || !data.success) {
+      throw new Error(data.error || 'Gagal memanggil hardware.')
+    }
+
+    return data
   }
 
   useEffect(() => {
@@ -127,6 +117,9 @@ const StudentPortalPage = () => {
 
     return () => {
       unsubscribe()
+      if (streamIntervalRef.current) {
+        clearInterval(streamIntervalRef.current)
+      }
       stopCamera()
     }
   }, [])
@@ -138,67 +131,98 @@ const StudentPortalPage = () => {
     if (scanning) return
 
     setCapturedImage('')
+    setDetected(null)
 
     try {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        setError('Browser tidak mendukung akses kamera.')
-        return
-      }
-
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: 'environment'
-        },
-        audio: false
-      })
-
-      streamRef.current = stream
-
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream
-        await videoRef.current.play()
-      }
-
       setCameraOn(true)
       setScanning(true)
+      setNotice('Kamera Raspberry Pi siap. Ambil gambar untuk memulai inferensi YOLO.')
 
-      runFakeDetection(catalog)
-      clearScannerTimer()
-      timerRef.current = setInterval(() => {
-        runFakeDetection(catalog)
-      }, 2400)
+      if (streamIntervalRef.current) {
+        clearInterval(streamIntervalRef.current)
+      }
+
+      const updateStreamFrame = () => {
+        setRemoteStreamUrl(`${RECOGNITION_URL}/api/snapshot?ts=${Date.now()}`)
+      }
+
+      updateStreamFrame()
+      streamIntervalRef.current = setInterval(updateStreamFrame, 100)
     } catch {
-      setError('Kamera tidak bisa diakses. Pastikan izin kamera sudah diaktifkan.')
+      setError('Kamera Raspberry Pi tidak bisa dijangkau saat ini.')
       stopCamera()
     }
   }
 
-  const handleCaptureImage = () => {
+  const handleCaptureImage = async () => {
     setError('')
     setNotice('')
 
-    if (!cameraOn || !videoRef.current || videoRef.current.readyState < 2) {
-      setError('Nyalakan kamera dulu sebelum mengambil gambar.')
+    if (!cameraOn) {
+      setError('Hubungkan dulu ke kamera Raspberry Pi sebelum mengambil gambar.')
       return
     }
 
-    const video = videoRef.current
-    const canvas = document.createElement('canvas')
-    canvas.width = video.videoWidth || 1280
-    canvas.height = video.videoHeight || 720
+    setRecognizing(true)
+    setNotice('Mengambil gambar dari kamera Raspberry Pi...')
 
-    const context = canvas.getContext('2d')
-    if (!context) {
-      setError('Browser tidak mendukung pengambilan gambar.')
-      return
+    try {
+      const snapshotResponse = await fetch(`${RECOGNITION_URL}/api/snapshot`)
+      if (!snapshotResponse.ok) {
+        throw new Error('Gagal mengambil gambar dari kamera Raspberry Pi.')
+      }
+
+      const blob = await snapshotResponse.blob()
+      const imageUrl = URL.createObjectURL(blob)
+      setCapturedImage(imageUrl)
+      setScanning(false)
+
+      const formData = new FormData()
+      formData.append('image', blob, 'capture.jpg')
+
+      const response = await fetch(`${RECOGNITION_URL}/api/recognize`, {
+        method: 'POST',
+        body: formData
+      })
+
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok || !data.success) {
+        throw new Error(data.error || 'Gagal memproses gambar dengan YOLO.')
+      }
+
+      const detection = data.best_detection || data.detections?.[0] || null
+      if (!detection) {
+        throw new Error('Tidak ada objek yang terdeteksi oleh YOLO.')
+      }
+
+      const width = 1280
+      const height = 720
+      const box = detection.bounding_box
+        ? {
+            x: `${Math.max(0, Math.min(100, (detection.bounding_box.x1 / width) * 100))}%`,
+            y: `${Math.max(0, Math.min(100, (detection.bounding_box.y1 / height) * 100))}%`,
+            w: `${Math.max(4, Math.min(100, ((detection.bounding_box.x2 - detection.bounding_box.x1) / width) * 100))}%`,
+            h: `${Math.max(4, Math.min(100, ((detection.bounding_box.y2 - detection.bounding_box.y1) / height) * 100))}%`
+          }
+        : {
+            x: '12%',
+            y: '20%',
+            w: '34%',
+            h: '24%'
+          }
+
+      setDetected({
+        name: detection.name || detection.nama_komponen || detection.class_name || 'Peralatan',
+        box,
+        confidence: detection.confidence || 0,
+        at: new Date().toLocaleTimeString('id-ID')
+      })
+      setNotice(`Deteksi YOLO berhasil: ${detection.name || detection.nama_komponen || detection.class_name || 'Peralatan'} (${Math.round((detection.confidence || 0) * 100)}%)`)
+    } catch (err) {
+      setError(err.message || 'Gagal memproses gambar dengan YOLO.')
+    } finally {
+      setRecognizing(false)
     }
-
-    context.drawImage(video, 0, 0, canvas.width, canvas.height)
-    setCapturedImage(canvas.toDataURL('image/jpeg', 0.92))
-    clearScannerTimer()
-    setScanning(false)
-    video.pause()
-    setNotice('Gambar berhasil diambil.')
   }
 
   const handleFinish = async () => {
@@ -284,6 +308,12 @@ const StudentPortalPage = () => {
         quantity: nextQuantity
       })
 
+      try {
+        await handleDoorTrigger(status, canonicalComponentName)
+      } catch (doorError) {
+        setNotice(`Data scan berhasil disimpan. Namun pemicu pintu gagal: ${doorError.message}`)
+      }
+
       setNotice('Data scan berhasil disimpan ke database dan akan tampil di Daftar Peminjam.')
       setDetected(null)
       setQuantity('1')
@@ -325,7 +355,8 @@ const StudentPortalPage = () => {
                 <button
                   type="button"
                   onClick={handleStartScan}
-                  className="flex w-full max-w-[240px] items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-3 text-sm sm:text-base font-bold text-white hover:bg-indigo-500 transition-colors"
+                  disabled={recognizing}
+                  className="flex w-full max-w-[240px] items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-3 text-sm sm:text-base font-bold text-white hover:bg-indigo-500 transition-colors disabled:opacity-70"
                 >
                   <Play size={16} className="shrink-0" />
                   Mulai
@@ -333,7 +364,8 @@ const StudentPortalPage = () => {
                 <button
                   type="button"
                   onClick={handleCaptureImage}
-                  className="flex w-full max-w-[240px] items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-3 text-sm sm:text-base font-bold text-white hover:bg-indigo-500 transition-colors"
+                  disabled={recognizing || !cameraOn}
+                  className="flex w-full max-w-[240px] items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-3 text-sm sm:text-base font-bold text-white hover:bg-indigo-500 transition-colors disabled:opacity-70"
                 >
                   <Camera size={16} className="shrink-0" />
                   Mengambil Gambar
@@ -341,7 +373,8 @@ const StudentPortalPage = () => {
                 <button
                   type="button"
                   onClick={stopCamera}
-                  className="flex w-full max-w-[240px] items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-3 text-sm sm:text-base font-bold text-white hover:bg-indigo-500 transition-colors"
+                  disabled={recognizing}
+                  className="flex w-full max-w-[240px] items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-3 text-sm sm:text-base font-bold text-white hover:bg-indigo-500 transition-colors disabled:opacity-70"
                 >
                   <Square size={16} className="shrink-0" />
                   Stop Kamera
@@ -387,9 +420,9 @@ const StudentPortalPage = () => {
                 <div className="absolute inset-0">
                   {capturedImage ? (
                     <img src={capturedImage} alt="Hasil tangkapan kamera" className="w-full h-full object-cover scale-x-[-1]" />
-                  ) : (
-                    <video ref={videoRef} autoPlay muted playsInline className="w-full h-full object-cover scale-x-[-1]" />
-                  )}
+                  ) : remoteStreamUrl ? (
+                    <img src={remoteStreamUrl} alt="Live kamera Raspberry Pi" className="w-full h-full object-cover scale-x-[-1]" />
+                  ) : null}
 
                   {!cameraOn && !capturedImage && (
                     <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-300 gap-2">

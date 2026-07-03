@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react'
-import { Trash2, Plus, Mail } from 'lucide-react'
+import { Fingerprint, Trash2, Plus, Mail } from 'lucide-react'
 import { getApp, getApps, initializeApp } from 'firebase/app'
-import { addDoc, collection, deleteDoc, doc, getFirestore, onSnapshot, serverTimestamp } from 'firebase/firestore'
+import { addDoc, collection, deleteDoc, doc, getFirestore, onSnapshot, serverTimestamp, updateDoc } from 'firebase/firestore'
 import firebaseConfig from '../firebaseConfig'
+import { RPI_ENDPOINT } from '../rpiConfig'
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig)
 const db = getFirestore(app)
@@ -54,13 +55,27 @@ const parseEmailInput = (value) => {
     .filter(Boolean)
 }
 
+const fingerprintModeLabels = {
+  register: 'Register Fingerprint',
+  verify: 'Verify Fingerprint'
+}
+
+const fingerprintStatusLabels = {
+  pending: 'Menunggu pendaftaran fingerprint',
+  registered: 'Fingerprint terdaftar',
+  verified: 'Fingerprint terverifikasi',
+  unknown: 'Belum diatur'
+}
+
 const EmailSettingsPage = () => {
   const [emails, setEmails] = useState(() => readCachedEmails())
   const [name, setName] = useState('')
   const [nim, setNim] = useState('')
   const [prodi, setProdi] = useState('')
   const [email, setEmail] = useState('')
+  const [fingerprintMode, setFingerprintMode] = useState('register')
   const [loading, setLoading] = useState(false)
+  const [fingerprintActionLoading, setFingerprintActionLoading] = useState('')
   const [error, setError] = useState('')
   const [syncNotice, setSyncNotice] = useState('')
   const [deletingId, setDeletingId] = useState('')
@@ -77,6 +92,9 @@ const EmailSettingsPage = () => {
           nim: data.nim || '',
           prodi: data.prodi || '',
           email: data.email || '',
+          fingerprintMode: data.fingerprintMode || 'register',
+          fingerprintStatus: data.fingerprintStatus || 'unknown',
+          fingerprintId: data.fingerprintId || '',
           createdAt: data.createdAt?.toDate ? data.createdAt.toDate().toLocaleDateString('id-ID') : '-'
         }
       })
@@ -134,6 +152,9 @@ const EmailSettingsPage = () => {
       nim: trimmedNim,
       prodi: trimmedProdi,
       email: item,
+      fingerprintMode,
+      fingerprintStatus: fingerprintMode === 'register' ? 'pending' : 'unknown',
+      fingerprintId: '',
       createdAt: new Date().toLocaleDateString('id-ID')
     }))
 
@@ -151,6 +172,9 @@ const EmailSettingsPage = () => {
           nim: item.nim,
           prodi: item.prodi,
           email: item.email,
+          fingerprintMode: item.fingerprintMode,
+          fingerprintStatus: item.fingerprintStatus,
+          fingerprintId: item.fingerprintId,
           createdAt: serverTimestamp()
         }))
       )
@@ -167,12 +191,65 @@ const EmailSettingsPage = () => {
     }
   }
 
-  const handleDelete = async (id) => {
-    const idAsString = String(id)
+  const handleRequestFingerprintRegistration = async (item) => {
+    const idAsString = String(item.id)
+    if (!idAsString || idAsString.startsWith('local-')) return
+
+    setFingerprintActionLoading(idAsString)
+
+    try {
+      await updateDoc(doc(db, 'student_email_settings', idAsString), {
+        fingerprintMode: 'register',
+        fingerprintStatus: 'pending',
+        fingerprintId: ''
+      })
+      setEmails((prev) => prev.map((row) => (
+        String(row.id) === idAsString
+          ? { ...row, fingerprintMode: 'register', fingerprintStatus: 'pending', fingerprintId: '' }
+          : row
+      )))
+      setSyncNotice('Permintaan registrasi fingerprint sudah disimpan. Raspberry Pi bisa membaca status pending ini.')
+
+      if (RPI_ENDPOINT) {
+        try {
+          const response = await fetch(`${RPI_ENDPOINT}/api/fingerprint/register`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              student_nim: item.nim,
+              student_name: item.name,
+              student_email: item.email,
+            }),
+          })
+
+          const data = await response.json()
+          if (!response.ok || !data.success) {
+            throw new Error(data.error || `HTTP ${response.status}`)
+          }
+
+          setSyncNotice('Permintaan fingerprint dikirim langsung ke Raspberry Pi.')
+        } catch (rpiError) {
+          setSyncNotice(`Firebase pending disimpan. Gagal kirim ke Raspberry Pi: ${rpiError.message}`)
+          console.error('Raspberry Pi request failed:', rpiError)
+        }
+      }
+    } catch (requestError) {
+      setSyncNotice('Gagal mengubah status fingerprint di Firebase.')
+      console.error('Request fingerprint registration failed:', requestError)
+    } finally {
+      setFingerprintActionLoading('')
+    }
+  }
+
+  const handleDelete = async (item) => {
+    const idAsString = String(item.id)
     if (deletingId === idAsString) return
 
+    const fingerprintId = String(item.fingerprintId || '').trim()
     setDeletingId(idAsString)
-    setEmails((prev) => prev.filter((item) => String(item.id) !== idAsString))
+    setEmails((prev) => prev.filter((row) => String(row.id) !== idAsString))
 
     if (idAsString.startsWith('local-')) {
       setDeletingId('')
@@ -180,6 +257,29 @@ const EmailSettingsPage = () => {
     }
 
     try {
+      if (fingerprintId && fingerprintId !== '0' && RPI_ENDPOINT) {
+        try {
+          const response = await fetch(`${RPI_ENDPOINT}/api/fingerprint/template`, {
+            method: 'DELETE',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ fingerprint_id: Number(fingerprintId) }),
+          })
+
+          const result = await response.json()
+          if (!response.ok || !result.success) {
+            console.warn('Fingerprint delete request failed:', result)
+            setSyncNotice(`Gagal hapus template fingerprint ${fingerprintId} di Raspberry Pi.`)
+          } else {
+            setSyncNotice(`Template fingerprint ${fingerprintId} berhasil dihapus dari Raspberry Pi.`)
+          }
+        } catch (rpiDeleteError) {
+          console.error('Raspberry Pi delete template failed:', rpiDeleteError)
+          setSyncNotice(`Gagal hubungi Raspberry Pi untuk hapus template fingerprint ${fingerprintId}.`)        
+        }
+      }
+
       await deleteDoc(doc(db, 'student_email_settings', idAsString))
     } catch (deleteError) {
       setSyncNotice('Gagal menghapus di Firebase. Perubahan tetap tercatat di browser.')
@@ -211,7 +311,7 @@ const EmailSettingsPage = () => {
             </div>
           )}
 
-          <form onSubmit={handleSubmit} className="grid grid-cols-1 xl:grid-cols-[1fr_1fr_1fr_1fr_auto] gap-3 sm:gap-4 items-end">
+          <form onSubmit={handleSubmit} className="grid grid-cols-1 xl:grid-cols-[1fr_1fr_1fr_1fr_1fr_auto] gap-3 sm:gap-4 items-end">
             <div>
               <label className="block text-sm font-semibold text-gray-800 mb-2 text-center">Nama Mahasiswa</label>
               <input
@@ -256,6 +356,18 @@ const EmailSettingsPage = () => {
               />
             </div>
 
+            <div>
+              <label className="block text-sm font-semibold text-gray-800 mb-2 text-center">Mode Fingerprint</label>
+              <select
+                value={fingerprintMode}
+                onChange={(e) => setFingerprintMode(e.target.value)}
+                className="w-full px-3 sm:px-4 py-2.5 sm:py-3 bg-white border-2 border-gray-200 rounded-lg focus:outline-none focus:border-emerald-500 transition-colors text-sm sm:text-base text-center"
+              >
+                <option value="register">Register Fingerprint</option>
+                <option value="verify">Verify Fingerprint</option>
+              </select>
+            </div>
+
             <button
               type="submit"
               disabled={loading}
@@ -288,19 +400,41 @@ const EmailSettingsPage = () => {
                     <p className="text-xs sm:text-sm text-gray-500 break-all">NIM: {item.nim || '-'}</p>
                     <p className="text-xs sm:text-sm text-gray-500 break-all">Program Studi: {item.prodi || '-'}</p>
                     <p className="text-xs sm:text-sm text-gray-500 break-all">{item.email}</p>
+                    <p className="text-xs sm:text-sm text-gray-500 break-all">
+                      Mode Fingerprint: {fingerprintModeLabels[item.fingerprintMode] || 'Register Fingerprint'}
+                    </p>
+                    <p className="text-xs sm:text-sm text-gray-500 break-all">
+                      Status Fingerprint: {fingerprintStatusLabels[item.fingerprintStatus] || fingerprintStatusLabels.unknown}
+                    </p>
+                    {item.fingerprintId ? (
+                      <p className="text-xs sm:text-sm text-gray-500 break-all">Fingerprint ID: {item.fingerprintId}</p>
+                    ) : null}
                     <p className="text-xs text-gray-400 mt-1">Ditambahkan: {item.createdAt}</p>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => handleDelete(item.id)}
-                    disabled={deletingId === String(item.id)}
-                    className="w-10 h-10 sm:w-11 sm:h-11 rounded-lg bg-red-500 text-white flex items-center justify-center hover:bg-red-600 transition-colors flex-shrink-0"
-                    aria-label="Hapus email"
-                    title="Hapus email"
-                  >
-                    <Trash2 size={18} />
-                  </button>
+                  <div className="flex flex-col gap-2 flex-shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleRequestFingerprintRegistration(item)}
+                      disabled={fingerprintActionLoading === String(item.id) || deletingId === String(item.id)}
+                      className="w-10 h-10 sm:w-11 sm:h-11 rounded-lg bg-emerald-500 text-white flex items-center justify-center hover:bg-emerald-600 transition-colors"
+                      aria-label="Register fingerprint"
+                      title="Register fingerprint"
+                    >
+                      <Fingerprint size={18} />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleDelete(item)}
+                      disabled={deletingId === String(item.id)}
+                      className="w-10 h-10 sm:w-11 sm:h-11 rounded-lg bg-red-500 text-white flex items-center justify-center hover:bg-red-600 transition-colors"
+                      aria-label="Hapus email"
+                      title="Hapus email"
+                    >
+                      <Trash2 size={18} />
+                    </button>
+                  </div>
                 </div>
               ))
             ) : (

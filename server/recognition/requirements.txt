@@ -4,3 +4,4 @@ numpy
 firebase-admin
 pillow
 requests
+ultralytics

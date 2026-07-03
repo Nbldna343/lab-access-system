@@ -11,10 +11,18 @@ Konfigurasi:
 """
 
 import os
+import threading
+import time
 from datetime import datetime
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, Response
 import numpy as np
 import cv2
+import requests
+
+try:
+    from ultralytics import YOLO
+except Exception:  # pragma: no cover - optional dependency
+    YOLO = None
 
 # Firebase admin
 import firebase_admin
@@ -24,9 +32,16 @@ from firebase_admin import credentials, db, firestore
 SERVICE_ACCOUNT = os.path.join(os.path.dirname(__file__), 'serviceAccountKey.json')
 FIREBASE_DB_URL = 'https://your-project.firebaseio.com/'  # Ganti URL database Anda (Realtime DB)
 TEMPLATE_DIR = os.path.join(os.path.dirname(__file__), 'models')
-DOOR_CONTROLLER_URL = 'http://DOOR_CONTROLLER_IP'  # ganti alamat door controller (contoh: http://192.168.1.50)
+DOOR_CONTROLLER_URL = os.getenv('DOOR_CONTROLLER_URL', 'http://127.0.0.1:5001').rstrip('/')
 
 app = Flask(__name__)
+
+@app.after_request
+def add_cors_headers(response):
+    response.headers['Access-Control-Allow-Origin'] = '*'
+    response.headers['Access-Control-Allow-Headers'] = 'Content-Type,Authorization'
+    response.headers['Access-Control-Allow-Methods'] = 'GET,POST,OPTIONS'
+    return response
 
 # Initialize Firebase
 fs_client = None
@@ -56,6 +71,83 @@ if os.path.isdir(TEMPLATE_DIR):
 print('Loaded templates:', [t['id'] for t in templates])
 
 bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
+
+yolo_model = None
+camera = None
+camera_lock = threading.Lock()
+latest_frame = None
+latest_frame_time = 0
+
+
+def get_camera():
+    global camera
+    if camera is None:
+        try:
+            # Try device 24 first (Raspberry Pi camera), then fallback to others
+            working_devices = [24, 25, 26, 27, 33, 34, 35, 36, 0, 1, 2, 3]
+            for device_id in working_devices:
+                try:
+                    camera = cv2.VideoCapture(device_id)
+                    if camera.isOpened():
+                        print(f'Camera initialized with device {device_id}')
+                        return camera
+                    camera.release()
+                    camera = None
+                except Exception:
+                    pass
+            
+            # If no device works, raise error
+            raise RuntimeError('No camera device available')
+        except Exception as exc:
+            print('Camera init failed:', exc)
+            camera = None
+    return camera
+
+
+def capture_loop():
+    global latest_frame, latest_frame_time
+    while True:
+        cap = get_camera()
+        if cap is None:
+            time.sleep(1)
+            continue
+        ok, frame = cap.read()
+        if ok:
+            with camera_lock:
+                latest_frame = frame
+                latest_frame_time = time.time()
+        time.sleep(0.03)
+
+
+threading.Thread(target=capture_loop, daemon=True).start()
+
+
+def load_yolo_model():
+    global yolo_model
+    if YOLO is None:
+        return None
+    if yolo_model is not None:
+        return yolo_model
+
+    candidate_paths = []
+    env_path = os.getenv('YOLO_MODEL_PATH', '').strip()
+    if env_path:
+        candidate_paths.append(env_path)
+    candidate_paths.extend([
+        os.path.join(os.path.dirname(__file__), '..', 'yolo_modeling', 'best.pt'),
+        os.path.join(os.path.dirname(__file__), '..', '..', 'Deteksi Objek Laboratorium', 'Deteksi Objek Laboratorium.pt'),
+        os.path.expanduser(r'~/Downloads/Deteksi Objek Laboratorium/Deteksi Objek Laboratorium.pt'),
+        os.path.expanduser(r'C:/Users/Hp/Downloads/Deteksi Objek Laboratorium/Deteksi Objek Laboratorium.pt')
+    ])
+
+    for path in candidate_paths:
+        if path and os.path.exists(path):
+            yolo_model = YOLO(path)
+            print('YOLO model loaded from', path)
+            return yolo_model
+
+    print('YOLO model not found. Set YOLO_MODEL_PATH to the .pt file.')
+    return None
 
 
 def write_to_firebase(path, data):
@@ -356,18 +448,100 @@ def sessions_for_uid():
             return jsonify({'status': 'ok', 'note': 'no-firebase', 'sessions': {}})
 
 
+@app.route('/api/stream')
+def stream_video():
+    def generate():
+        while True:
+            with camera_lock:
+                frame = latest_frame.copy() if latest_frame is not None else None
+            if frame is None:
+                time.sleep(0.1)
+                continue
+
+            _, buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            frame_bytes = buffer.tobytes()
+            yield (b'--frame\r\n'
+                   b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
+            time.sleep(0.05)
+
+    return Response(generate(), mimetype='multipart/x-mixed-replace; boundary=frame')
+
+
+@app.route('/api/snapshot', methods=['GET'])
+def snapshot_image():
+    global latest_frame
+    
+    # Use latest frame from capture loop if available
+    with camera_lock:
+        frame = latest_frame.copy() if latest_frame is not None else None
+    
+    if frame is None:
+        # Try direct capture as fallback
+        cap = get_camera()
+        if cap is None:
+            return jsonify({'success': False, 'error': 'camera unavailable'}), 503
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            return jsonify({'success': False, 'error': 'failed to read camera frame'}), 500
+
+    try:
+        _, buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        if buffer is None or len(buffer) == 0:
+            return jsonify({'success': False, 'error': 'failed to encode frame'}), 500
+        return Response(buffer.tobytes(), mimetype='image/jpeg')
+    except Exception as e:
+        print('Snapshot encoding error:', e)
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
 @app.route('/api/recognize', methods=['POST'])
 def recognize():
-    # expects multipart/form-data with file field name 'image'
     if 'image' not in request.files:
-        return jsonify({'error': 'no image'}), 400
+        return jsonify({'success': False, 'error': 'no image'}), 400
+
     file = request.files['image']
     arr = np.frombuffer(file.read(), np.uint8)
-    img = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if img is None:
-        return jsonify({'error': 'bad image'}), 400
+        return jsonify({'success': False, 'error': 'bad image'}), 400
 
-    kp2, des2 = orb.detectAndCompute(img, None)
+    model = load_yolo_model()
+    if model is not None:
+        try:
+            conf_threshold = float(os.getenv('YOLO_CONF_THRESHOLD', '0.25'))
+            results = model(img, conf=conf_threshold, stream=False)
+            detections = []
+            for result in results:
+                for box in result.boxes:
+                    cls_id = int(box.cls[0])
+                    conf = float(box.conf[0])
+                    xyxy = box.xyxy[0].tolist()
+                    name = model.names[cls_id] if hasattr(model, 'names') else str(cls_id)
+                    detections.append({
+                        'name': name,
+                        'confidence': round(conf, 4),
+                        'bounding_box': {
+                            'x1': round(float(xyxy[0]), 2),
+                            'y1': round(float(xyxy[1]), 2),
+                            'x2': round(float(xyxy[2]), 2),
+                            'y2': round(float(xyxy[3]), 2)
+                        }
+                    })
+            detections.sort(key=lambda item: item['confidence'], reverse=True)
+            best_detection = detections[0] if detections else None
+            return jsonify({
+                'success': True,
+                'source': 'yolo',
+                'detections': detections,
+                'best_detection': best_detection,
+                'detected_name': best_detection['name'] if best_detection else None
+            }), 200
+        except Exception as exc:
+            print('YOLO inference failed:', exc)
+
+    # Fallback to template matching when YOLO model is unavailable.
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    kp2, des2 = orb.detectAndCompute(gray, None)
     best = None
     best_matches = 0
     for t in templates:
@@ -381,10 +555,27 @@ def recognize():
             best = t['id']
     print('Recognition result:', best, 'matches:', best_matches)
     if best and best_matches > 8:
-        return jsonify({'part_id': best, 'matches': best_matches})
-    else:
-        return jsonify({'part_id': None, 'matches': best_matches}), 200
+        return jsonify({'success': True, 'source': 'template', 'part_id': best, 'matches': best_matches}), 200
+    return jsonify({'success': True, 'source': 'template', 'part_id': None, 'matches': best_matches}), 200
+
+
+@app.route('/api/door/open', methods=['POST'])
+def door_open_proxy():
+    payload = request.get_json(silent=True) or {}
+    try:
+        response = requests.post(
+            f'{DOOR_CONTROLLER_URL}/api/door/open',
+            json=payload,
+            timeout=8
+        )
+        response.raise_for_status()
+        body = response.json() if response.content else {}
+        return jsonify({'success': True, **body}), 200
+    except Exception as exc:
+        print('Door controller proxy failed:', exc)
+        return jsonify({'success': False, 'error': str(exc)}), 502
 
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    port = int(os.getenv('PORT', '5001'))
+    app.run(host='0.0.0.0', port=port, debug=False, use_reloader=False)
